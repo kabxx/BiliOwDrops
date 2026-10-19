@@ -10,7 +10,6 @@ use anyhow::{anyhow, Context};
 use crate::domain::{CacheFile, CachedAccountRecord, CachedAccountSummary, DiscoveryResult};
 
 pub const CACHE_VERSION: u32 = 1;
-#[cfg(not(target_os = "macos"))]
 pub const CACHE_DIRECTORY: &str = "BiliOwDropsData";
 pub const CACHE_FILENAME: &str = "accounts.json";
 const ALLOWED_COOKIES: [&str; 8] = [
@@ -24,36 +23,26 @@ const ALLOWED_COOKIES: [&str; 8] = [
     "LIVE_BUVID",
 ];
 
-#[cfg(not(target_os = "macos"))]
 pub fn cache_path_for_executable(executable: impl AsRef<Path>) -> PathBuf {
-    executable
-        .as_ref()
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(CACHE_DIRECTORY)
-        .join(CACHE_FILENAME)
+    let executable = executable.as_ref();
+    let base = executable
+        .ancestors()
+        .find(|path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+        })
+        .and_then(|bundle| bundle.parent())
+        .or_else(|| executable.parent())
+        .unwrap_or_else(|| Path::new("."));
+    base.join(CACHE_DIRECTORY).join(CACHE_FILENAME)
 }
 
 pub fn cache_path_for_current_executable() -> anyhow::Result<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| anyhow!("无法定位 macOS 用户目录"))?;
-        Ok(home
-            .join("Library")
-            .join("Application Support")
-            .join("BiliOwDrops")
-            .join(CACHE_FILENAME))
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(cache_path_for_executable(
-            std::env::current_exe().context("无法定位程序目录")?,
-        ))
-    }
+    let path = cache_path_for_executable(std::env::current_exe().context("无法定位程序目录")?);
+    Ok(path)
 }
+
 
 #[derive(Clone, Debug)]
 pub struct AccountCache {
@@ -426,6 +415,15 @@ mod tests {
         assert_eq!(
             cache_path_for_executable(r"C:\app\BiliOwDrops.exe"),
             PathBuf::from(r"C:\app\BiliOwDropsData\accounts.json")
+        );
+    }
+    #[test]
+    fn mac_app_bundle_data_is_next_to_bundle() {
+        assert_eq!(
+            cache_path_for_executable(
+                "/Users/wxh/Desktop/BiliOwDrops/BiliOwDrops.app/Contents/MacOS/BiliOwDrops"
+            ),
+            PathBuf::from("/Users/wxh/Desktop/BiliOwDrops/BiliOwDropsData/accounts.json")
         );
     }
     #[test]

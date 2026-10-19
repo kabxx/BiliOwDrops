@@ -89,6 +89,8 @@ pub struct TaskCheckpoint {
     pub state: CheckpointState,
     #[serde(skip_serializing)]
     pub raw_status: i32,
+    #[serde(skip)]
+    pub reward_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -102,6 +104,8 @@ pub struct TaskProgress {
     pub limit: f64,
     #[serde(skip_serializing)]
     pub raw_status: i32,
+    #[serde(skip)]
+    pub rewardable: bool,
     pub sampled_at: String,
     pub checkpoints: Vec<TaskCheckpoint>,
 }

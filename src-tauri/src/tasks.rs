@@ -5,6 +5,19 @@ use serde_json::{Map, Value};
 
 use crate::domain::{CheckpointState, TaskCheckpoint, TaskProgress};
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskScope {
+    pub checkpoint_ids: HashSet<String>,
+    pub reward_ids_by_checkpoint: HashMap<String, String>,
+    pub rewardable: bool,
+}
+
+impl TaskScope {
+    pub fn allows_rewards(&self) -> bool {
+        self.rewardable
+    }
+}
+
 #[cfg(test)]
 pub fn parse_task_progress(payload: &Value) -> Vec<TaskProgress> {
     parse_task_progress_internal(payload, CheckpointScope::All)
@@ -12,27 +25,24 @@ pub fn parse_task_progress(payload: &Value) -> Vec<TaskProgress> {
 
 pub fn parse_task_progress_with_allowed_by_task(
     payload: &Value,
-    allowed_checkpoint_ids_by_task: &HashMap<String, HashSet<String>>,
+    scopes_by_task: &HashMap<String, TaskScope>,
 ) -> Vec<TaskProgress> {
-    parse_task_progress_internal(
-        payload,
-        CheckpointScope::ByTask(allowed_checkpoint_ids_by_task),
-    )
+    parse_task_progress_internal(payload, CheckpointScope::ByTask(scopes_by_task))
 }
 
 #[derive(Clone, Copy)]
 enum CheckpointScope<'a> {
     #[cfg(test)]
     All,
-    ByTask(&'a HashMap<String, HashSet<String>>),
+    ByTask(&'a HashMap<String, TaskScope>),
 }
 
 impl<'a> CheckpointScope<'a> {
-    fn allowed_for(self, task_id: &str) -> Option<&'a HashSet<String>> {
+    fn scope_for(self, task_id: &str) -> Option<&'a TaskScope> {
         match self {
             #[cfg(test)]
             Self::All => None,
-            Self::ByTask(ids) => ids.get(task_id),
+            Self::ByTask(scopes) => scopes.get(task_id),
         }
     }
 
@@ -58,19 +68,19 @@ fn parse_task_progress_internal(payload: &Value, scope: CheckpointScope<'_>) -> 
             if id.is_empty() {
                 return None;
             }
-            let allowed_checkpoint_ids = scope.allowed_for(&id);
-            if scope.is_by_task() && allowed_checkpoint_ids.is_none() {
+            let task_scope = scope.scope_for(&id);
+            if scope.is_by_task() && task_scope.is_none() {
                 return None;
             }
+            let rewardable = task_scope.is_none_or(TaskScope::allows_rewards);
             let (mut current, mut limit) = task_numbers(item);
             let has_explicit_limit =
                 first_value(item, &["limit", "target", "total", "max", "max_value"]).is_some();
-            let is_watch_duration = is_watch_duration_task(item);
             let raw_checkpoints = first_value(item, &["check_points", "accumulative_check_points"]);
-            let mut checkpoints = if scope.is_by_task() && is_watch_duration {
-                Vec::new()
+            let mut checkpoints = if rewardable {
+                parse_checkpoints_with_scope(raw_checkpoints, task_scope)
             } else {
-                parse_checkpoints(raw_checkpoints, allowed_checkpoint_ids)
+                Vec::new()
             };
             checkpoints.sort_by(|left, right| {
                 left.limit
@@ -80,7 +90,7 @@ fn parse_task_progress_internal(payload: &Value, scope: CheckpointScope<'_>) -> 
             for (index, checkpoint) in checkpoints.iter_mut().enumerate() {
                 checkpoint.key = format!("checkpoint-{}", index + 1);
             }
-            if limit <= 0.0 && !is_watch_duration && !has_explicit_limit {
+            if limit <= 0.0 && rewardable && !has_explicit_limit {
                 if let Some(last) = checkpoints
                     .iter()
                     .max_by(|left, right| left.limit.total_cmp(&right.limit))
@@ -100,6 +110,7 @@ fn parse_task_progress_internal(payload: &Value, scope: CheckpointScope<'_>) -> 
                 current,
                 limit,
                 raw_status,
+                rewardable,
                 sampled_at: sampled_at.clone(),
                 checkpoints,
             })
@@ -114,9 +125,17 @@ fn parse_task_progress_internal(payload: &Value, scope: CheckpointScope<'_>) -> 
     tasks
 }
 
-pub fn parse_checkpoints(
+fn parse_checkpoints_with_scope(
+    raw: Option<&Value>,
+    scope: Option<&TaskScope>,
+) -> Vec<TaskCheckpoint> {
+    parse_checkpoint_values(raw, scope.map(|value| &value.checkpoint_ids), scope)
+}
+
+fn parse_checkpoint_values(
     raw: Option<&Value>,
     allowed_checkpoint_ids: Option<&HashSet<String>>,
+    scope: Option<&TaskScope>,
 ) -> Vec<TaskCheckpoint> {
     let mut seen = HashSet::new();
     raw.and_then(Value::as_array)
@@ -136,6 +155,8 @@ pub fn parse_checkpoints(
             }
             let raw_status = int_value(first_value(item, &["status", "task_status"]));
             let (current, limit) = checkpoint_numbers(item);
+            let reward_id =
+                scope.and_then(|value| value.reward_ids_by_checkpoint.get(&id).cloned());
             Some(TaskCheckpoint {
                 id: id.clone(),
                 key: String::new(),
@@ -145,8 +166,13 @@ pub fn parse_checkpoints(
                 ),
                 current,
                 limit,
-                state: checkpoint_state(raw_status),
+                state: if scope.is_some() {
+                    checkpoint_state_for_reward(raw_status, reward_id.is_some())
+                } else {
+                    checkpoint_state(raw_status)
+                },
                 raw_status,
+                reward_id,
             })
         })
         .collect()
@@ -213,22 +239,18 @@ pub fn is_watch_indicator(value: &str) -> bool {
         || value.contains("观看")
 }
 
-fn is_watch_duration_task(item: &Map<String, Value>) -> bool {
-    ["task_name", "taskName", "name", "title", "alias"]
-        .iter()
-        .map(|key| string_value(item.get(*key)).to_lowercase())
-        .any(|value| {
-            value.contains("观看时长")
-                || value.contains("watch_time")
-                || value.contains("view_time")
-        })
-}
-
 pub fn checkpoint_state(raw_status: i32) -> CheckpointState {
     match raw_status {
         2 => CheckpointState::Claimable,
         3 | 6 => CheckpointState::Claimed,
         _ => CheckpointState::Pending,
+    }
+}
+fn checkpoint_state_for_reward(raw_status: i32, has_reward: bool) -> CheckpointState {
+    if !has_reward {
+        CheckpointState::Pending
+    } else {
+        checkpoint_state(raw_status)
     }
 }
 
@@ -281,7 +303,7 @@ fn nonempty_or(fallback: &str, value: String) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-
+    use std::collections::HashMap;
     #[test]
     fn parses_dynamic_limits_and_nested_checkpoint_indicators() {
         let payload = json!({"data":{"list":[{
@@ -298,6 +320,27 @@ mod tests {
         assert_eq!(parsed[0].checkpoints.len(), 2);
         assert_eq!(parsed[0].checkpoints[0].limit, 90.0);
         assert_eq!(parsed[0].checkpoints[0].state, CheckpointState::Claimable);
+    }
+
+    #[test]
+    fn non_reward_scope_does_not_expose_claimable_checkpoint() {
+        let payload = json!({"data":{"list":[{
+            "task_id":"timer",
+            "task_status":2,
+            "limit":600,
+            "check_points":[{"sid":"timer-sid","status":2,"limit":600}]
+        }]}});
+        let scopes = HashMap::from([(
+            "timer".to_string(),
+            TaskScope {
+                rewardable: false,
+                ..TaskScope::default()
+            },
+        )]);
+        let parsed = parse_task_progress_with_allowed_by_task(&payload, &scopes);
+        assert_eq!(parsed.len(), 1);
+        assert!(!parsed[0].rewardable);
+        assert!(parsed[0].checkpoints.is_empty());
     }
 
     #[test]

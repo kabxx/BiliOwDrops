@@ -58,6 +58,9 @@ impl RewardTracker {
         let mut all_confirmed = true;
         for task in progress {
             returned.insert(task.id.clone());
+            if !task.rewardable {
+                continue;
+            }
             if task.checkpoints.is_empty() {
                 let point = TaskCheckpoint {
                     id: task.id.clone(),
@@ -67,6 +70,7 @@ impl RewardTracker {
                     limit: task.limit,
                     state: state_from_task(task),
                     raw_status: task.raw_status,
+                    reward_id: None,
                 };
                 if !is_claimed(point.state) {
                     all_confirmed = false;
@@ -292,6 +296,7 @@ mod tests {
             current,
             limit,
             raw_status: 0,
+            rewardable: true,
             sampled_at: String::new(),
             checkpoints: points,
         }
@@ -311,6 +316,7 @@ mod tests {
                 CheckpointState::Pending
             },
             raw_status: status,
+            reward_id: Some(id.into()),
         }
     }
     #[tokio::test]
@@ -349,6 +355,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(api.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn progress_only_task_never_claims() {
+        let api = Arc::new(ClaimApi {
+            calls: AtomicUsize::new(0),
+        });
+        let cancel = CancellationToken::new();
+        let mut tracker = RewardTracker::new(["timer".into()]);
+        let mut timer = task(600.0, 600.0, vec![point("timer", 600.0, 2)]);
+        timer.rewardable = false;
+        tracker
+            .process(&cancel, api.as_ref(), std::slice::from_ref(&timer))
+            .await
+            .unwrap();
+        assert_eq!(api.calls.load(Ordering::SeqCst), 0);
     }
     #[tokio::test]
     async fn failed_claim_respects_one_minute_cooldown() {

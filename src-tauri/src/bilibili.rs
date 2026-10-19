@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     time::Duration,
 };
 
@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     domain::{BiliApi, Cookie, LiveRoomInfo, TaskProgress, TraceState},
-    tasks::parse_task_progress_with_allowed_by_task,
+    tasks::{parse_task_progress_with_allowed_by_task, TaskScope},
     watch_protocol::{build_x25kn_signature, strict_secret_rules, X25knSignaturePayload},
 };
 
@@ -56,8 +56,7 @@ pub struct BiliClient {
     user_agent: String,
     wbi: std::sync::Arc<std::sync::Mutex<WbiState>>,
     wbi_refresh: std::sync::Arc<tokio::sync::Mutex<()>>,
-    active_checkpoint_ids_by_task:
-        std::sync::Arc<std::sync::Mutex<HashMap<String, HashSet<String>>>>,
+    active_task_scopes: std::sync::Arc<std::sync::Mutex<HashMap<String, TaskScope>>>,
     endpoint_base: Option<String>,
 }
 
@@ -145,7 +144,7 @@ impl BiliClient {
             },
             wbi: Default::default(),
             wbi_refresh: Default::default(),
-            active_checkpoint_ids_by_task: Default::default(),
+            active_task_scopes: Default::default(),
             endpoint_base,
         }
     }
@@ -336,13 +335,12 @@ impl BiliClient {
             return Ok(Vec::new());
         }
         anyhow::ensure!(task_list.is_array(), "task progress list is not ready");
-        let allowed_checkpoint_ids_by_task = self
-            .active_checkpoint_ids_by_task
+        let task_scopes_by_task = self
+            .active_task_scopes
             .lock()
             .map_err(|_| anyhow::anyhow!("今天的掉宝节点读取状态不可用"))?
             .clone();
-        let progress =
-            parse_task_progress_with_allowed_by_task(&payload, &allowed_checkpoint_ids_by_task);
+        let progress = parse_task_progress_with_allowed_by_task(&payload, &task_scopes_by_task);
         Ok(progress)
     }
 
@@ -355,9 +353,9 @@ impl BiliClient {
         let html = self
             .request_text(cancel, format!("{LIVE_ROOM_PAGE}{room_id}"))
             .await?;
-        let (task_ids, checkpoint_ids_by_task) = extract_task_scope_from_page(&html)?;
-        if let Ok(mut active) = self.active_checkpoint_ids_by_task.lock() {
-            *active = checkpoint_ids_by_task;
+        let (task_ids, task_scopes_by_task) = extract_task_scope_from_page(&html)?;
+        if let Ok(mut active) = self.active_task_scopes.lock() {
+            *active = task_scopes_by_task;
         }
         Ok(task_ids)
     }
@@ -1024,9 +1022,9 @@ fn normalized_task_ids(values: &[String]) -> Vec<String> {
     ids
 }
 
-type TaskCheckpointMap = HashMap<String, HashSet<String>>;
+type TaskScopeMap = HashMap<String, TaskScope>;
 
-fn extract_task_scope_from_page(html: &str) -> anyhow::Result<(Vec<String>, TaskCheckpointMap)> {
+fn extract_task_scope_from_page(html: &str) -> anyhow::Result<(Vec<String>, TaskScopeMap)> {
     let marker = "window.__BILIACT_EVAPAGEDATA__";
     let Some(marker_start) = html.find(marker) else {
         // A valid room page without the activity payload means there is no
@@ -1056,7 +1054,7 @@ fn extract_task_scope_from_page(html: &str) -> anyhow::Result<(Vec<String>, Task
     Ok(task_scope_from_node(&root))
 }
 
-fn task_scope_from_node(node: &Value) -> (Vec<String>, TaskCheckpointMap) {
+fn task_scope_from_node(node: &Value) -> (Vec<String>, TaskScopeMap) {
     let mut values = Vec::new();
     let mut checkpoint_ids_by_task = HashMap::new();
     if !collect_task_list_data(node, &mut values, &mut checkpoint_ids_by_task) {
@@ -1162,7 +1160,7 @@ fn find_activated_panel_id(value: &Value) -> Option<&str> {
 fn collect_task_list_data(
     value: &Value,
     values: &mut Vec<String>,
-    checkpoint_ids_by_task: &mut HashMap<String, HashSet<String>>,
+    checkpoint_ids_by_task: &mut HashMap<String, TaskScope>,
 ) -> bool {
     match value {
         Value::Object(object) => {
@@ -1198,7 +1196,7 @@ fn collect_task_list_data(
 fn collect_task_list_entries(
     raw_tasks: Option<&Value>,
     values: &mut Vec<String>,
-    checkpoint_ids_by_task: &mut HashMap<String, HashSet<String>>,
+    checkpoint_ids_by_task: &mut HashMap<String, TaskScope>,
 ) {
     let Some(tasks) = raw_tasks.and_then(Value::as_array) else {
         return;
@@ -1214,33 +1212,61 @@ fn collect_task_list_entries(
             continue;
         };
         values.push(task_id.to_string());
-        let checkpoint_ids = checkpoint_ids_by_task
+        let scope = checkpoint_ids_by_task
             .entry(task_id.to_string())
             .or_default();
-        if !is_watch_duration_page_task(task) {
-            collect_checkpoint_ids(task, checkpoint_ids);
+        scope.rewardable = task_allows_rewards(task);
+        if scope.rewardable {
+            collect_checkpoint_ids(task, scope);
         }
     }
 }
 
-fn is_watch_duration_page_task(task: &Map<String, Value>) -> bool {
-    ["task_name", "taskName", "name", "title", "alias"]
+fn task_allows_rewards(task: &Map<String, Value>) -> bool {
+    for key in [
+        "rewardable",
+        "hasReward",
+        "has_reward",
+        "canReceive",
+        "can_receive",
+    ] {
+        if let Some(value) = task.get(key).and_then(Value::as_bool) {
+            return value;
+        }
+    }
+    !["taskDes", "task_desc", "description", "desc"]
         .iter()
-        .map(|key| string_value(task.get(*key)).to_lowercase())
-        .any(|value| {
-            value.contains("观看时长")
-                || value.contains("watch_time")
-                || value.contains("view_time")
-        })
+        .map(|key| string_value(task.get(*key)))
+        .any(|value| description_declares_no_reward(&value))
 }
 
-fn collect_checkpoint_ids(task: &Map<String, Value>, checkpoint_ids: &mut HashSet<String>) {
+fn description_declares_no_reward(value: &str) -> bool {
+    let normalized = value
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    normalized.contains("无其他奖励")
+        || normalized.contains("nootherreward")
+        || normalized.contains("noreward")
+}
+
+fn collect_checkpoint_ids(task: &Map<String, Value>, scope: &mut TaskScope) {
     let Some(checkpoints) = task.get("checkpoints").and_then(Value::as_array) else {
         return;
     };
     for checkpoint in checkpoints.iter().filter_map(Value::as_object) {
+        let reward_id = ["awardsid", "award_id", "awardId", "reward_id", "rewardId"]
+            .iter()
+            .find_map(|key| {
+                checkpoint
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            });
         for key in [
-            "awardsid",
             "ztasksid",
             "sid",
             "task_id",
@@ -1249,14 +1275,24 @@ fn collect_checkpoint_ids(task: &Map<String, Value>, checkpoint_ids: &mut HashSe
             "checkpoint_id",
             "checkpointId",
         ] {
-            if let Some(id) = checkpoint.get(key).and_then(Value::as_str) {
-                if !id.trim().is_empty() {
-                    checkpoint_ids.insert(id.to_string());
-                }
+            let Some(id) = checkpoint
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            scope.checkpoint_ids.insert(id.to_string());
+            if let Some(reward_id) = reward_id.as_ref() {
+                scope
+                    .reward_ids_by_checkpoint
+                    .insert(id.to_string(), reward_id.clone());
             }
         }
     }
 }
+
 fn image_key(value: &str) -> String {
     value
         .rsplit('/')
@@ -1546,12 +1582,50 @@ mod tests {
             }]
         }));
         let (ids, checkpoints) = extract_task_scope_from_page(&html).unwrap();
+        assert_eq!(ids, vec!["6ERAcwloghvp4i00", "6ERAcwloghvolb00"]);
+        assert!(checkpoints["6ERAcwloghvp4i00"]
+            .checkpoint_ids
+            .contains("6ERAcwloghvp4i00"));
         assert_eq!(
-            ids,
-            vec!["6ERAcwloghvp4i00", "6ERAcwloghvolb00"]
+            checkpoints["6ERAcwloghvp4i00"]
+                .reward_ids_by_checkpoint
+                .get("6ERAcwloghvp4i00")
+                .map(String::as_str),
+            Some("5ERAnwloghve5k00")
         );
-        assert!(checkpoints["6ERAcwloghvp4i00"].contains("5ERAnwloghve5k00"));
-        assert!(checkpoints["6ERAcwloghvolb00"].contains("5ERAnwloghvw4400"));
+        assert!(checkpoints["6ERAcwloghvolb00"]
+            .checkpoint_ids
+            .contains("6ERAcwloghvolb00"));
+        assert_eq!(
+            checkpoints["6ERAcwloghvolb00"]
+                .reward_ids_by_checkpoint
+                .get("6ERAcwloghvolb00")
+                .map(String::as_str),
+            Some("5ERAnwloghvw4400")
+        );
+    }
+
+    #[test]
+    fn no_reward_task_is_kept_as_progress_only() {
+        let html = eva_html(json!({
+            "layerTree": [{
+                "props": {
+                    "tasklist": [{
+                        "taskId": "timer-task",
+                        "taskDes": "仅记录累计时长，无其他奖励",
+                        "checkpoints": [{
+                            "awardsid": "reward-id",
+                            "ztasksid": "timer-task"
+                        }]
+                    }]
+                }
+            }]
+        }));
+        let (ids, scopes) = extract_task_scope_from_page(&html).unwrap();
+        assert_eq!(ids, vec!["timer-task"]);
+        assert!(!scopes["timer-task"].rewardable);
+        assert!(scopes["timer-task"].checkpoint_ids.is_empty());
+        assert!(scopes["timer-task"].reward_ids_by_checkpoint.is_empty());
     }
 
     #[test]
@@ -1566,7 +1640,6 @@ mod tests {
         let (ids, _) = extract_task_scope_from_page(&html).unwrap();
         assert_eq!(ids, vec!["today-task"]);
     }
-
 
     #[test]
     fn x25kn_hmac_chain_matches_go_vector() {

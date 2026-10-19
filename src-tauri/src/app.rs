@@ -737,6 +737,7 @@ mod tests {
             current,
             limit: 240.0,
             raw_status: 0,
+            rewardable: true,
             sampled_at: sampled_at.to_rfc3339(),
             checkpoints: vec![],
         }
