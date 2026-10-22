@@ -30,8 +30,7 @@ BiliOwDrops 是一款用于 B 站直播 OW 掉宝活动的桌面工具。它会�
 
 为方便下次启动时直接选用已登录账号，应用会保存账号摘要及运行所需的 B 站登录信息。缓存文件路径如下：
 
-- **Windows**：程序所在目录下的 `BiliOwDropsData\accounts.json`
-- **macOS**：`~/Library/Application Support/BiliOwDrops/accounts.json`
+- **Windows/macOS**：程序所在目录（macOS 为 `.app` 的同级目录）下的 `BiliOwDropsData/accounts.json`
 
 ---
 
