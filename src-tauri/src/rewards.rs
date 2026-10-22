@@ -62,21 +62,8 @@ impl RewardTracker {
                 continue;
             }
             if task.checkpoints.is_empty() {
-                let point = TaskCheckpoint {
-                    id: task.id.clone(),
-                    key: task.task_key.clone(),
-                    name: task.name.clone(),
-                    current: task.current,
-                    limit: task.limit,
-                    state: state_from_task(task),
-                    raw_status: task.raw_status,
-                    reward_id: None,
-                };
-                if !is_claimed(point.state) {
+                if !matches!(task.raw_status, 3 | 6) {
                     all_confirmed = false;
-                    if is_claimable(point.state) {
-                        self.claim_if_due(cancel, api, &point).await?;
-                    }
                 }
                 continue;
             }
@@ -149,16 +136,6 @@ impl RewardTracker {
             Err(error) if error.to_string() == "操作已取消" => Err(error),
             Err(_) => Ok(()),
         }
-    }
-}
-
-fn state_from_task(task: &TaskProgress) -> CheckpointState {
-    if matches!(task.raw_status, 3 | 6) {
-        CheckpointState::Claimed
-    } else if task.raw_status == 2 {
-        CheckpointState::Claimable
-    } else {
-        CheckpointState::Pending
     }
 }
 
@@ -370,6 +347,21 @@ mod tests {
             .process(&cancel, api.as_ref(), std::slice::from_ref(&timer))
             .await
             .unwrap();
+        assert_eq!(api.calls.load(Ordering::SeqCst), 0);
+    }
+    #[tokio::test]
+    async fn rewardable_task_without_checkpoints_never_claims() {
+        let api = Arc::new(ClaimApi {
+            calls: AtomicUsize::new(0),
+        });
+        let cancel = CancellationToken::new();
+        let mut tracker = RewardTracker::new(["parent".into()]);
+        let mut task = task(600.0, 600.0, vec![]);
+        task.raw_status = 2;
+        assert!(!tracker
+            .process(&cancel, api.as_ref(), std::slice::from_ref(&task))
+            .await
+            .unwrap());
         assert_eq!(api.calls.load(Ordering::SeqCst), 0);
     }
     #[tokio::test]
