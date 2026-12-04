@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::{bail, Context};
-use chrono::Utc;
+use chrono::{Datelike, FixedOffset, NaiveDate, Utc};
 use md5::{Digest as Md5Digest, Md5};
 use reqwest::{header, Method};
 use serde_json::{json, Map, Value};
@@ -1025,6 +1025,18 @@ fn normalized_task_ids(values: &[String]) -> Vec<String> {
 type TaskScopeMap = HashMap<String, TaskScope>;
 
 fn extract_task_scope_from_page(html: &str) -> anyhow::Result<(Vec<String>, TaskScopeMap)> {
+    extract_task_scope_from_page_on(html, current_bilibili_date())
+}
+
+fn current_bilibili_date() -> NaiveDate {
+    let beijing = FixedOffset::east_opt(8 * 3600).expect("UTC+8 offset is valid");
+    Utc::now().with_timezone(&beijing).date_naive()
+}
+
+fn extract_task_scope_from_page_on(
+    html: &str,
+    today: NaiveDate,
+) -> anyhow::Result<(Vec<String>, TaskScopeMap)> {
     let marker = "window.__BILIACT_EVAPAGEDATA__";
     let Some(marker_start) = html.find(marker) else {
         // A valid room page without the activity payload means there is no
@@ -1043,9 +1055,21 @@ fn extract_task_scope_from_page(html: &str) -> anyhow::Result<(Vec<String>, Task
     if root.is_null() || root.is_array() {
         return Ok((Vec::new(), HashMap::new()));
     }
-    if let Some(active_panel_id) = find_activated_panel_id(&root) {
-        if let Some(active_panel) = find_active_panel(&root, active_panel_id) {
-            return Ok(task_scope_from_node(active_panel));
+    let tab_containers = find_tab_containers(&root);
+    if !tab_containers.is_empty() {
+        // Prefer a tab container whose panels actually hold drop tasklists;
+        // otherwise keep the first tab container to preserve legacy empty-panel behavior.
+        let (tab_container, active_panel_id) = tab_containers
+            .iter()
+            .copied()
+            .find(|(container, _)| {
+                collect_tab_panels(container)
+                    .into_iter()
+                    .any(node_has_task_list)
+            })
+            .unwrap_or(tab_containers[0]);
+        if let Some(panel) = select_tab_panel(&root, tab_container, active_panel_id, today) {
+            return Ok(task_scope_from_node(panel));
         }
         // Old tab layout with a panel id but no matching panel: still empty.
         return Ok((Vec::new(), HashMap::new()));
@@ -1125,6 +1149,746 @@ fn balanced_json_object(raw: &str) -> Option<&str> {
     None
 }
 
+fn find_tab_containers<'a>(value: &'a Value) -> Vec<(&'a Value, &'a str)> {
+    let mut containers = Vec::new();
+    collect_tab_containers(value, &mut containers);
+    containers
+}
+
+fn collect_tab_containers<'a>(value: &'a Value, out: &mut Vec<(&'a Value, &'a str)>) {
+    match value {
+        Value::Object(object) => {
+            let direct = object
+                .get("activatedTabPanelId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let from_props = object
+                .get("props")
+                .and_then(Value::as_object)
+                .and_then(|props| props.get("activatedTabPanelId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            if let Some(active_id) = direct.or(from_props) {
+                out.push((value, active_id));
+            }
+            for (key, child) in object {
+                // Skip descending into `props` when `props.activatedTabPanelId` was already
+                // attached to this parent EvaTabs container node.
+                if key == "props" && from_props.is_some() {
+                    continue;
+                }
+                collect_tab_containers(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_tab_containers(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_tab_panels<'a>(tab_container: &'a Value) -> Vec<&'a Value> {
+    let mut panels = Vec::new();
+    let Some(object) = tab_container.as_object() else {
+        return panels;
+    };
+    if let Some(children) = object.get("children").and_then(Value::as_array) {
+        panels.extend(children.iter().filter(|child| child.is_object()));
+    }
+    if let Some(slots) = object.get("slots").and_then(Value::as_array) {
+        for slot in slots.iter().filter_map(Value::as_object) {
+            if let Some(children) = slot.get("children").and_then(Value::as_array) {
+                panels.extend(children.iter().filter(|child| child.is_object()));
+            }
+        }
+    }
+    panels
+}
+
+fn node_has_task_list(value: &Value) -> bool {
+    let mut values = Vec::new();
+    let mut scopes = HashMap::new();
+    collect_task_list_data(value, &mut values, &mut scopes) && !values.is_empty()
+}
+
+fn select_tab_panel<'a>(
+    root: &'a Value,
+    tab_container: &'a Value,
+    active_panel_id: &str,
+    today: NaiveDate,
+) -> Option<&'a Value> {
+    let panels = collect_tab_panels(tab_container);
+    if panels.len() >= 2 {
+        if let Some(panel) = select_panel_for_date(root, &panels, today) {
+            return Some(panel);
+        }
+    }
+    // Preserve legacy behavior: fall back to the statically configured activatedTabPanelId.
+    find_active_panel(tab_container, active_panel_id)
+        .or_else(|| find_active_panel(root, active_panel_id))
+}
+
+fn select_panel_for_date<'a>(
+    root: &Value,
+    panels: &[&'a Value],
+    today: NaiveDate,
+) -> Option<&'a Value> {
+    // 1. Explicit calendar date or date range on tab headers (or task names if image-only tabs).
+    for use_task_names in [false, true] {
+        let mut matched: Option<&'a Value> = None;
+        let mut match_count = 0usize;
+        for panel in panels {
+            let texts = panel_candidate_texts(panel, use_task_names);
+            if texts
+                .iter()
+                .any(|text| text_matches_explicit_date(text, today))
+            {
+                matched = Some(*panel);
+                match_count += 1;
+            }
+        }
+        if match_count == 1 {
+            return matched;
+        }
+    }
+
+    // 2. Relative day labels (e.g. DAY1-2, DAY3, DAY4, DAY5 or 第3天) paired with
+    //    the event date range declared in the page text (e.g. 12月02日-12月06日).
+    for use_task_names in [false, true] {
+        let panel_day_ranges = panels
+            .iter()
+            .map(|panel| {
+                panel_candidate_texts(panel, use_task_names)
+                    .into_iter()
+                    .find_map(parse_day_range_from_text)
+            })
+            .collect::<Vec<_>>();
+        let labeled_count = panel_day_ranges.iter().filter(|item| item.is_some()).count();
+        if labeled_count < 2 {
+            continue;
+        }
+        let max_panel_day = panel_day_ranges
+            .iter()
+            .filter_map(|item| item.map(|(_, end)| end))
+            .max()
+            .unwrap_or(0);
+        let Some((activity_start, activity_end)) =
+            find_activity_date_range(root, today, max_panel_day)
+        else {
+            continue;
+        };
+        if today < activity_start || today > activity_end {
+            continue;
+        }
+        let day_index = (today - activity_start).num_days() as u32 + 1;
+        let mut matched: Option<&'a Value> = None;
+        let mut match_count = 0usize;
+        for (panel, range) in panels.iter().zip(panel_day_ranges.iter()) {
+            if let Some((start_day, end_day)) = range {
+                if (*start_day..=*end_day).contains(&day_index) {
+                    matched = Some(*panel);
+                    match_count += 1;
+                }
+            }
+        }
+        if match_count == 1 {
+            return matched;
+        }
+    }
+
+    None
+}
+
+fn panel_candidate_texts<'a>(panel: &'a Value, use_task_names: bool) -> Vec<&'a str> {
+    let mut texts = Vec::new();
+    if !use_task_names {
+        if let Some(object) = panel.as_object() {
+            for key in ["title", "label", "name"] {
+                if let Some(text) = object.get(key).and_then(Value::as_str) {
+                    push_unique_text(&mut texts, text);
+                }
+            }
+            if let Some(props) = object.get("props").and_then(Value::as_object) {
+                for key in ["title", "label", "name"] {
+                    if let Some(text) = props.get(key).and_then(Value::as_str) {
+                        push_unique_text(&mut texts, text);
+                    }
+                }
+                if let Some(tab_item) = props.get("tabItem").and_then(Value::as_object) {
+                    for sub_key in ["tabItemProps", "activatedTabItemProps"] {
+                        if let Some(text) = tab_item
+                            .get(sub_key)
+                            .and_then(Value::as_object)
+                            .and_then(|item| item.get("textContent"))
+                            .and_then(Value::as_object)
+                            .and_then(|content| content.get("content"))
+                            .and_then(Value::as_str)
+                        {
+                            push_unique_text(&mut texts, text);
+                        }
+                    }
+                    for key in ["title", "text", "label", "name", "content"] {
+                        if let Some(text) = tab_item.get(key).and_then(Value::as_str) {
+                            push_unique_text(&mut texts, text);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        collect_panel_task_names(panel, &mut texts);
+    }
+    texts
+}
+
+fn push_unique_text<'a>(texts: &mut Vec<&'a str>, raw: &'a str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !texts.contains(&trimmed) {
+        texts.push(trimmed);
+    }
+}
+
+fn collect_panel_task_names<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::Object(object) => {
+            if let Some(tasks) = object.get("tasklist").and_then(Value::as_array) {
+                for task in tasks.iter().filter_map(Value::as_object) {
+                    for key in ["taskName", "task_name", "name", "title"] {
+                        if let Some(text) = task.get(key).and_then(Value::as_str) {
+                            push_unique_text(out, text);
+                        }
+                    }
+                }
+            }
+            for child in object.values() {
+                collect_panel_task_names(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_panel_task_names(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_activity_date_range(
+    root: &Value,
+    today: NaiveDate,
+    max_panel_day: u32,
+) -> Option<(NaiveDate, NaiveDate)> {
+    let mut texts = Vec::new();
+    collect_page_prose_texts(root, &mut texts);
+
+    let mut best: Option<(i32, (NaiveDate, NaiveDate))> = None;
+    for text in texts {
+        let has_hint = ["活动", "时间", "日期", "直播", "期间", "掉宝", "赛程", "开放"]
+            .iter()
+            .any(|keyword| text.contains(keyword));
+        for (start, end) in parse_explicit_date_ranges(text, today) {
+            if today < start || today > end {
+                continue;
+            }
+            let span_days = (end - start).num_days() as u32 + 1;
+            let mut score = 0;
+            if has_hint {
+                score += 100;
+            }
+            if max_panel_day > 0 && span_days == max_panel_day {
+                score += 50;
+            } else if max_panel_day > 0 && span_days >= max_panel_day {
+                score += 20;
+            }
+            if best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, (start, end)));
+            }
+        }
+    }
+    best.map(|(_, range)| range)
+}
+
+fn collect_page_prose_texts<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::Object(object) => {
+            for (key, child) in object {
+                if matches!(
+                    key.as_str(),
+                    "version"
+                        | "uuid"
+                        | "id"
+                        | "style"
+                        | "background"
+                        | "backgroundColor"
+                        | "color"
+                        | "src"
+                        | "url"
+                        | "href"
+                        | "image"
+                        | "img"
+                        | "icon"
+                        | "taskId"
+                        | "task_id"
+                        | "awardsid"
+                        | "award_id"
+                        | "awardId"
+                        | "ztasksid"
+                        | "sid"
+                        | "activatedTabPanelId"
+                ) {
+                    continue;
+                }
+                collect_page_prose_texts(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_page_prose_texts(child, out);
+            }
+        }
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 600
+                || trimmed.starts_with("http://")
+                || trimmed.starts_with("https://")
+                || trimmed.starts_with("//")
+                || trimmed.starts_with("rgb(")
+                || trimmed.starts_with("rgba(")
+                || trimmed.starts_with('#')
+            {
+                return;
+            }
+            out.push(trimmed);
+        }
+        _ => {}
+    }
+}
+
+fn parse_day_range_from_text(text: &str) -> Option<(u32, u32)> {
+    parse_ascii_day_range(text).or_else(|| parse_chinese_day_range(text))
+}
+
+fn parse_ascii_day_range(text: &str) -> Option<(u32, u32)> {
+    let bytes = text.as_bytes();
+    for (idx, _) in text.char_indices() {
+        let rest = &text[idx..];
+        if rest.len() < 4 || !rest.as_bytes()[..3].eq_ignore_ascii_case(b"day") {
+            continue;
+        }
+        if idx > 0 && bytes[idx - 1].is_ascii_alphabetic() {
+            continue;
+        }
+        let mut cursor = idx + 3;
+        while cursor < bytes.len()
+            && (bytes[cursor].is_ascii_whitespace()
+                || matches!(bytes[cursor], b'.' | b'_'))
+        {
+            cursor += 1;
+        }
+        let Some((start, after_start)) = parse_u32_at(text, cursor) else {
+            continue;
+        };
+        if !(1..=60).contains(&start) {
+            continue;
+        }
+        let mut end = start;
+        let sep_cursor = skip_whitespace(text, after_start);
+        if let Some(after_sep) = consume_day_range_separator(text, sep_cursor) {
+            let mut end_cursor = skip_whitespace(text, after_sep);
+            if text[end_cursor..].len() >= 3
+                && text[end_cursor..].as_bytes()[..3].eq_ignore_ascii_case(b"day")
+            {
+                end_cursor += 3;
+                while end_cursor < bytes.len()
+                    && (bytes[end_cursor].is_ascii_whitespace()
+                        || matches!(bytes[end_cursor], b'.' | b'_'))
+                {
+                    end_cursor += 1;
+                }
+            }
+            if let Some((parsed_end, _)) = parse_u32_at(text, end_cursor) {
+                if (start..=60).contains(&parsed_end) {
+                    end = parsed_end;
+                }
+            }
+        }
+        return Some((start, end));
+    }
+    None
+}
+
+fn parse_chinese_day_range(text: &str) -> Option<(u32, u32)> {
+    for (idx, ch) in text.char_indices() {
+        if ch != '第' {
+            continue;
+        }
+        let cursor = skip_whitespace(text, idx + ch.len_utf8());
+        let Some((start, after_start)) = parse_u32_at(text, cursor) else {
+            continue;
+        };
+        if !(1..=60).contains(&start) {
+            continue;
+        }
+        let mut next = skip_whitespace(text, after_start);
+        let mut start_has_unit = false;
+        if let Some(unit) = text[next..].chars().next().filter(|c| matches!(c, '天' | '日')) {
+            start_has_unit = true;
+            next += unit.len_utf8();
+        }
+        let sep_cursor = skip_whitespace(text, next);
+        if let Some(after_sep) = consume_day_range_separator(text, sep_cursor) {
+            let mut end_cursor = skip_whitespace(text, after_sep);
+            if text[end_cursor..].starts_with('第') {
+                end_cursor = skip_whitespace(text, end_cursor + '第'.len_utf8());
+            }
+            if let Some((end, after_end)) = parse_u32_at(text, end_cursor) {
+                if (start..=60).contains(&end) {
+                    let unit_cursor = skip_whitespace(text, after_end);
+                    let end_has_unit = text[unit_cursor..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| matches!(c, '天' | '日'));
+                    if end_has_unit || start_has_unit {
+                        return Some((start, end));
+                    }
+                }
+            }
+        }
+        if start_has_unit {
+            return Some((start, start));
+        }
+    }
+    None
+}
+
+fn consume_day_range_separator(text: &str, idx: usize) -> Option<usize> {
+    let ch = text[idx..].chars().next()?;
+    if matches!(
+        ch,
+        '-' | '–' | '—' | '－' | '~' | '～' | '/' | '&' | '、' | '至' | '到'
+    ) {
+        Some(idx + ch.len_utf8())
+    } else {
+        None
+    }
+}
+
+fn consume_date_range_separator(text: &str, idx: usize) -> Option<usize> {
+    let ch = text[idx..].chars().next()?;
+    if matches!(ch, '-' | '–' | '—' | '－' | '~' | '～' | '至' | '到') {
+        Some(idx + ch.len_utf8())
+    } else {
+        None
+    }
+}
+
+fn skip_whitespace(text: &str, mut idx: usize) -> usize {
+    while let Some(ch) = text[idx..].chars().next() {
+        if ch.is_whitespace() {
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+fn parse_u32_at(text: &str, idx: usize) -> Option<(u32, usize)> {
+    let bytes = text.as_bytes();
+    let mut end = idx;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == idx {
+        return None;
+    }
+    let value = text[idx..end].parse::<u32>().ok()?;
+    Some((value, end))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParsedDateStyle {
+    Chinese { has_day_unit: bool },
+    Numeric(char),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PartialDate {
+    year: Option<i32>,
+    month: u32,
+    day: u32,
+    end_idx: usize,
+    style: ParsedDateStyle,
+}
+
+fn prev_char(text: &str, idx: usize) -> Option<char> {
+    text[..idx].chars().next_back()
+}
+
+fn next_char(text: &str, idx: usize) -> Option<char> {
+    text[idx..].chars().next()
+}
+
+fn parse_partial_date_at(
+    text: &str,
+    idx: usize,
+    allow_dash_md: bool,
+) -> Option<PartialDate> {
+    if let Some(prev) = prev_char(text, idx) {
+        if prev.is_ascii_digit() || matches!(prev, '.' | '/') || (allow_dash_md && prev == '-') {
+            return None;
+        }
+    }
+    let (n1, after_n1) = parse_u32_at(text, idx)?;
+    let sep = next_char(text, after_n1)?;
+
+    // Chinese date: [YYYY年]M月D[日|号]
+    if sep == '年' && (2000..=2100).contains(&n1) {
+        let after_year = after_n1 + sep.len_utf8();
+        let (month, after_month) = parse_u32_at(text, after_year)?;
+        if !(1..=12).contains(&month) || next_char(text, after_month) != Some('月') {
+            return None;
+        }
+        let after_month_unit = after_month + '月'.len_utf8();
+        let (day, after_day) = parse_u32_at(text, after_month_unit)?;
+        if !(1..=31).contains(&day) {
+            return None;
+        }
+        let (end_idx, has_day_unit) = match next_char(text, after_day) {
+            Some(c @ ('日' | '号')) => (after_day + c.len_utf8(), true),
+            _ => (after_day, false),
+        };
+        return Some(PartialDate {
+            year: Some(n1 as i32),
+            month,
+            day,
+            end_idx,
+            style: ParsedDateStyle::Chinese { has_day_unit },
+        });
+    }
+    if sep == '月' && (1..=12).contains(&n1) {
+        let after_month_unit = after_n1 + sep.len_utf8();
+        let (day, after_day) = parse_u32_at(text, after_month_unit)?;
+        if !(1..=31).contains(&day) {
+            return None;
+        }
+        let (end_idx, has_day_unit) = match next_char(text, after_day) {
+            Some(c @ ('日' | '号')) => (after_day + c.len_utf8(), true),
+            _ => (after_day, false),
+        };
+        return Some(PartialDate {
+            year: None,
+            month: n1,
+            day,
+            end_idx,
+            style: ParsedDateStyle::Chinese { has_day_unit },
+        });
+    }
+
+    // Numeric date: YYYY<sep>M<sep>D or M<sep>D
+    if matches!(sep, '.' | '/' | '-') {
+        let after_sep1 = after_n1 + sep.len_utf8();
+        if (2000..=2100).contains(&n1) {
+            let (month, after_month) = parse_u32_at(text, after_sep1)?;
+            if !(1..=12).contains(&month) || next_char(text, after_month) != Some(sep) {
+                return None;
+            }
+            let (day, after_day) = parse_u32_at(text, after_month + sep.len_utf8())?;
+            if !(1..=31).contains(&day) {
+                return None;
+            }
+            if next_char(text, after_day).is_some_and(|c| c.is_ascii_digit() || c == sep) {
+                return None;
+            }
+            return Some(PartialDate {
+                year: Some(n1 as i32),
+                month,
+                day,
+                end_idx: after_day,
+                style: ParsedDateStyle::Numeric(sep),
+            });
+        }
+        if (sep != '-' || allow_dash_md) && (1..=12).contains(&n1) {
+            let (day, after_day) = parse_u32_at(text, after_sep1)?;
+            if !(1..=31).contains(&day) {
+                return None;
+            }
+            if next_char(text, after_day)
+                .is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | '/'))
+            {
+                return None;
+            }
+            if sep == '-' && next_char(text, after_day) == Some('-') {
+                return None;
+            }
+            return Some(PartialDate {
+                year: None,
+                month: n1,
+                day,
+                end_idx: after_day,
+                style: ParsedDateStyle::Numeric(sep),
+            });
+        }
+    }
+
+    None
+}
+
+fn resolve_date_range(
+    start: PartialDate,
+    end: PartialDate,
+    today: NaiveDate,
+) -> Option<(NaiveDate, NaiveDate)> {
+    let candidate_years: Vec<i32> = match start.year {
+        Some(year) => vec![year],
+        None => vec![today.year(), today.year() - 1, today.year() + 1],
+    };
+    let mut fallback: Option<(i64, (NaiveDate, NaiveDate))> = None;
+    for start_year in candidate_years {
+        let Some(start_date) = NaiveDate::from_ymd_opt(start_year, start.month, start.day) else {
+            continue;
+        };
+        let end_year = end.year.unwrap_or_else(|| {
+            if (end.month, end.day) < (start.month, start.day) {
+                start_year + 1
+            } else {
+                start_year
+            }
+        });
+        let Some(end_date) = NaiveDate::from_ymd_opt(end_year, end.month, end.day) else {
+            continue;
+        };
+        let span = (end_date - start_date).num_days();
+        if !(0..=60).contains(&span) {
+            continue;
+        }
+        if start_date <= today && today <= end_date {
+            return Some((start_date, end_date));
+        }
+        let distance = if today < start_date {
+            (start_date - today).num_days()
+        } else {
+            (today - end_date).num_days()
+        };
+        if fallback.is_none_or(|(best_dist, _)| distance < best_dist) {
+            fallback = Some((distance, (start_date, end_date)));
+        }
+    }
+    fallback.map(|(_, range)| range)
+}
+
+fn resolve_single_date(date: PartialDate, today: NaiveDate) -> Option<NaiveDate> {
+    if let Some(year) = date.year {
+        return NaiveDate::from_ymd_opt(year, date.month, date.day);
+    }
+    [today.year(), today.year() - 1, today.year() + 1]
+        .into_iter()
+        .filter_map(|year| NaiveDate::from_ymd_opt(year, date.month, date.day))
+        .min_by_key(|candidate| (*candidate - today).num_days().abs())
+}
+
+fn parse_explicit_date_ranges(text: &str, today: NaiveDate) -> Vec<(NaiveDate, NaiveDate)> {
+    let mut ranges = Vec::new();
+    let mut min_idx = 0usize;
+    for (idx, _) in text.char_indices() {
+        if idx < min_idx {
+            continue;
+        }
+        let Some(start) = parse_partial_date_at(text, idx, false) else {
+            continue;
+        };
+        let sep_cursor = skip_whitespace(text, start.end_idx);
+        let Some(after_sep) = consume_date_range_separator(text, sep_cursor) else {
+            continue;
+        };
+        let end_cursor = skip_whitespace(text, after_sep);
+        let end = if let Some(parsed_end) = parse_partial_date_at(text, end_cursor, false) {
+            if matches!(
+                (start.style, parsed_end.style),
+                (
+                    ParsedDateStyle::Chinese {
+                        has_day_unit: false
+                    },
+                    ParsedDateStyle::Chinese {
+                        has_day_unit: false
+                    }
+                )
+            ) {
+                continue;
+            }
+            parsed_end
+        } else if let Some((end_day, after_day)) = parse_u32_at(text, end_cursor) {
+            if !(1..=31).contains(&end_day)
+                || next_char(text, after_day)
+                    .is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | '/' | '月' | '年'))
+            {
+                continue;
+            }
+            match start.style {
+                ParsedDateStyle::Chinese { .. } => {
+                    let Some(unit) = next_char(text, after_day).filter(|c| matches!(c, '日' | '号'))
+                    else {
+                        continue;
+                    };
+                    PartialDate {
+                        year: start.year,
+                        month: start.month,
+                        day: end_day,
+                        end_idx: after_day + unit.len_utf8(),
+                        style: ParsedDateStyle::Chinese { has_day_unit: true },
+                    }
+                }
+                ParsedDateStyle::Numeric(sep) => PartialDate {
+                    year: start.year,
+                    month: start.month,
+                    day: end_day,
+                    end_idx: after_day,
+                    style: ParsedDateStyle::Numeric(sep),
+                },
+            }
+        } else {
+            continue;
+        };
+
+        if let Some(resolved) = resolve_date_range(start, end, today) {
+            ranges.push(resolved);
+            min_idx = end.end_idx;
+        }
+    }
+    ranges
+}
+
+fn text_matches_explicit_date(text: &str, today: NaiveDate) -> bool {
+    let ranges = parse_explicit_date_ranges(text, today);
+    if !ranges.is_empty() {
+        return ranges
+            .into_iter()
+            .any(|(start, end)| start <= today && today <= end);
+    }
+    for (idx, _) in text.char_indices() {
+        let Some(date) = parse_partial_date_at(text, idx, true) else {
+            continue;
+        };
+        if matches!(
+            date.style,
+            ParsedDateStyle::Chinese {
+                has_day_unit: false
+            }
+        ) {
+            continue;
+        }
+        if resolve_single_date(date, today) == Some(today) {
+            return true;
+        }
+    }
+    false
+}
+
 fn find_active_panel<'a>(value: &'a Value, active_panel_id: &str) -> Option<&'a Value> {
     match value {
         Value::Object(object) => {
@@ -1142,17 +1906,6 @@ fn find_active_panel<'a>(value: &'a Value, active_panel_id: &str) -> Option<&'a 
         Value::Array(items) => items
             .iter()
             .find_map(|child| find_active_panel(child, active_panel_id)),
-        _ => None,
-    }
-}
-
-fn find_activated_panel_id(value: &Value) -> Option<&str> {
-    match value {
-        Value::Object(object) => object
-            .get("activatedTabPanelId")
-            .and_then(Value::as_str)
-            .or_else(|| object.values().find_map(find_activated_panel_id)),
-        Value::Array(items) => items.iter().find_map(find_activated_panel_id),
         _ => None,
     }
 }
@@ -1249,6 +2002,9 @@ fn description_declares_no_reward(value: &str) -> bool {
     normalized.contains("无其他奖励")
         || normalized.contains("nootherreward")
         || normalized.contains("noreward")
+        || normalized.contains("仅用于每日观赛计时")
+        || normalized.contains("仅用于观赛计时")
+        || normalized.contains("仅用于计时")
 }
 
 fn collect_checkpoint_ids(task: &Map<String, Value>, scope: &mut TaskScope) {
@@ -1639,6 +2395,358 @@ mod tests {
         }));
         let (ids, _) = extract_task_scope_from_page(&html).unwrap();
         assert_eq!(ids, vec!["today-task"]);
+    }
+
+    #[test]
+    fn multi_day_eva_tabs_selects_panel_for_current_date_when_activated_tab_is_stale() {
+        let html = eva_html(json!({
+            "layerTree": [{
+                "slots": [{
+                    "children": [
+                        {
+                            "name": "EvaText",
+                            "version": "1.0.27",
+                            "props": {
+                                "content": "本次活动时间为12月02日-12月06日 直播时间内"
+                            }
+                        },
+                        {
+                            "name": "EraTasklistPc",
+                            "props": {
+                                "tasklist": [{
+                                    "taskId": "timer-outside",
+                                    "taskName": "计时器",
+                                    "taskDes": "计时器仅用于每日观赛计时  每日00：00刷新"
+                                }]
+                            }
+                        },
+                        {
+                            "name": "EvaTabs",
+                            "props": {
+                                "activatedTabPanelId": "panel-day12"
+                            },
+                            "slots": [{
+                                "children": [
+                                    {
+                                        "name": "EvaTabs.Panel",
+                                        "props": {
+                                            "id": "panel-day12",
+                                            "tabItem": {
+                                                "tabItemProps": { "textContent": { "content": "DAY1-2" } },
+                                                "activatedTabItemProps": { "textContent": { "content": "DAY1-2" } }
+                                            }
+                                        },
+                                        "slots": [{
+                                            "children": [{
+                                                "props": {
+                                                    "tasklist": [
+                                                        { "taskId": "day12-a", "taskName": "DAY1-2观看直播" },
+                                                        { "taskId": "day12-b", "taskName": "DAY1-2观看直播" }
+                                                    ]
+                                                }
+                                            }]
+                                        }]
+                                    },
+                                    {
+                                        "name": "EvaTabs.Panel",
+                                        "props": {
+                                            "id": "panel-day3",
+                                            "tabItem": {
+                                                "tabItemProps": { "textContent": { "content": "DAY3" } },
+                                                "activatedTabItemProps": { "textContent": { "content": "DAY3" } }
+                                            }
+                                        },
+                                        "slots": [{
+                                            "children": [{
+                                                "props": {
+                                                    "tasklist": [{
+                                                        "taskId": "day3-task",
+                                                        "taskName": "DAY3观看直播",
+                                                        "checkpoints": [{
+                                                            "awardsid": "reward-day3",
+                                                            "ztasksid": "cp-day3"
+                                                        }]
+                                                    }]
+                                                }
+                                            }]
+                                        }]
+                                    },
+                                    {
+                                        "name": "EvaTabs.Panel",
+                                        "props": {
+                                            "id": "panel-day4",
+                                            "tabItem": {
+                                                "tabItemProps": { "textContent": { "content": "DAY4" } }
+                                            }
+                                        },
+                                        "slots": [{
+                                            "children": [{
+                                                "props": {
+                                                    "tasklist": [
+                                                        { "taskId": "day4-a", "taskName": "DAY4观看直播" },
+                                                        { "taskId": "day4-b", "taskName": "DAY4观看直播" }
+                                                    ]
+                                                }
+                                            }]
+                                        }]
+                                    },
+                                    {
+                                        "name": "EvaTabs.Panel",
+                                        "props": {
+                                            "id": "panel-day5",
+                                            "tabItem": {
+                                                "tabItemProps": { "textContent": { "content": "DAY5" } }
+                                            }
+                                        },
+                                        "slots": [{
+                                            "children": [{
+                                                "props": {
+                                                    "tasklist": [{ "taskId": "day5-a", "taskName": "DAY5观看直播" }]
+                                                }
+                                            }]
+                                        }]
+                                    }
+                                ]
+                            }]
+                        }
+                    ]
+                }]
+            }]
+        }));
+
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        assert_eq!(
+            extract_task_scope_from_page_on(&html, d(2026, 12, 2))
+                .unwrap()
+                .0,
+            vec!["day12-a", "day12-b"]
+        );
+        assert_eq!(
+            extract_task_scope_from_page_on(&html, d(2026, 12, 3))
+                .unwrap()
+                .0,
+            vec!["day12-a", "day12-b"]
+        );
+        let (day3_ids, day3_scopes) =
+            extract_task_scope_from_page_on(&html, d(2026, 12, 4)).unwrap();
+        assert_eq!(day3_ids, vec!["day3-task"]);
+        assert!(day3_scopes["day3-task"].rewardable);
+        assert!(day3_scopes["day3-task"].checkpoint_ids.contains("cp-day3"));
+        assert_eq!(
+            day3_scopes["day3-task"]
+                .reward_ids_by_checkpoint
+                .get("cp-day3")
+                .map(String::as_str),
+            Some("reward-day3")
+        );
+        assert_eq!(
+            extract_task_scope_from_page_on(&html, d(2026, 12, 5))
+                .unwrap()
+                .0,
+            vec!["day4-a", "day4-b"]
+        );
+        assert_eq!(
+            extract_task_scope_from_page_on(&html, d(2026, 12, 6))
+                .unwrap()
+                .0,
+            vec!["day5-a"]
+        );
+        // Before/after the activity range, fall back to activatedTabPanelId.
+        assert_eq!(
+            extract_task_scope_from_page_on(&html, d(2026, 12, 1))
+                .unwrap()
+                .0,
+            vec!["day12-a", "day12-b"]
+        );
+        assert_eq!(
+            extract_task_scope_from_page_on(&html, d(2026, 12, 7))
+                .unwrap()
+                .0,
+            vec!["day12-a", "day12-b"]
+        );
+    }
+
+    #[test]
+    fn explicit_date_tabs_select_today_panel_without_activity_range() {
+        let html = eva_html(json!({
+            "props": { "activatedTabPanelId": "p1" },
+            "slots": [{
+                "children": [
+                    {
+                        "props": {
+                            "id": "p1",
+                            "tabItem": { "tabItemProps": { "textContent": { "content": "12月2日-12月3日" } } },
+                            "tasklist": [{ "taskId": "t-1202" }]
+                        }
+                    },
+                    {
+                        "props": {
+                            "id": "p2",
+                            "tabItem": { "tabItemProps": { "textContent": { "content": "12月4日" } } },
+                            "tasklist": [{ "taskId": "t-1204" }]
+                        }
+                    },
+                    {
+                        "props": {
+                            "id": "p3",
+                            "tabItem": { "tabItemProps": { "textContent": { "content": "12.05" } } },
+                            "tasklist": [{ "taskId": "t-1205" }]
+                        }
+                    },
+                    {
+                        "props": {
+                            "id": "p4",
+                            "tabItem": { "tabItemProps": { "textContent": { "content": "12/06" } } },
+                            "tasklist": [{ "taskId": "t-1206" }]
+                        }
+                    }
+                ]
+            }]
+        }));
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        assert_eq!(
+            extract_task_scope_from_page_on(&html, d(2026, 12, 3))
+                .unwrap()
+                .0,
+            vec!["t-1202"]
+        );
+        assert_eq!(
+            extract_task_scope_from_page_on(&html, d(2026, 12, 4))
+                .unwrap()
+                .0,
+            vec!["t-1204"]
+        );
+        assert_eq!(
+            extract_task_scope_from_page_on(&html, d(2026, 12, 5))
+                .unwrap()
+                .0,
+            vec!["t-1205"]
+        );
+        assert_eq!(
+            extract_task_scope_from_page_on(&html, d(2026, 12, 6))
+                .unwrap()
+                .0,
+            vec!["t-1206"]
+        );
+    }
+
+    #[test]
+    fn cross_year_activity_date_range_and_image_only_tabs_resolve_today() {
+        let html = eva_html(json!({
+            "layerTree": [{
+                "slots": [{
+                    "children": [
+                        { "props": { "content": "活动时间：12月30日-1月2日" } },
+                        {
+                            "props": { "activatedTabPanelId": "p1" },
+                            "slots": [{
+                                "children": [
+                                    {
+                                        "props": {
+                                            "id": "p1",
+                                            "tasklist": [{ "taskId": "d1", "taskName": "DAY1观看直播" }]
+                                        }
+                                    },
+                                    {
+                                        "props": {
+                                            "id": "p2",
+                                            "tasklist": [{ "taskId": "d2", "taskName": "DAY2观看直播" }]
+                                        }
+                                    },
+                                    {
+                                        "props": {
+                                            "id": "p3",
+                                            "tasklist": [{ "taskId": "d3", "taskName": "DAY3观看直播" }]
+                                        }
+                                    },
+                                    {
+                                        "props": {
+                                            "id": "p4",
+                                            "tasklist": [{ "taskId": "d4", "taskName": "DAY4观看直播" }]
+                                        }
+                                    }
+                                ]
+                            }]
+                        }
+                    ]
+                }]
+            }]
+        }));
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        assert_eq!(
+            extract_task_scope_from_page_on(&html, d(2026, 12, 31))
+                .unwrap()
+                .0,
+            vec!["d2"]
+        );
+        assert_eq!(
+            extract_task_scope_from_page_on(&html, d(2027, 1, 1))
+                .unwrap()
+                .0,
+            vec!["d3"]
+        );
+        assert_eq!(
+            extract_task_scope_from_page_on(&html, d(2027, 1, 2))
+                .unwrap()
+                .0,
+            vec!["d4"]
+        );
+    }
+
+    #[test]
+    fn timer_only_description_is_kept_as_progress_only() {
+        let html = eva_html(json!({
+            "layerTree": [{
+                "props": {
+                    "tasklist": [{
+                        "taskId": "daily-timer",
+                        "taskName": "计时器",
+                        "taskDes": "计时器仅用于每日观赛计时  每日00：00刷新",
+                        "checkpoints": [{
+                            "awardsid": "1",
+                            "ztasksid": "daily-timer-cp"
+                        }]
+                    }]
+                }
+            }]
+        }));
+        let (ids, scopes) = extract_task_scope_from_page(&html).unwrap();
+        assert_eq!(ids, vec!["daily-timer"]);
+        assert!(!scopes["daily-timer"].rewardable);
+        assert!(scopes["daily-timer"].checkpoint_ids.is_empty());
+    }
+
+    #[test]
+    fn decorative_tabs_without_tasklist_do_not_shadow_drop_tabs() {
+        let html = eva_html(json!({
+            "layerTree": [{
+                "slots": [{
+                    "children": [
+                        {
+                            "name": "EvaTabs",
+                            "props": { "activatedTabPanelId": "schedule-1" },
+                            "slots": [{
+                                "children": [{ "props": { "id": "schedule-1", "content": "赛程" } }]
+                            }]
+                        },
+                        {
+                            "name": "EvaTabs",
+                            "props": { "activatedTabPanelId": "drops-1" },
+                            "slots": [{
+                                "children": [{
+                                    "props": {
+                                        "id": "drops-1",
+                                        "tasklist": [{ "taskId": "real-drop" }]
+                                    }
+                                }]
+                            }]
+                        }
+                    ]
+                }]
+            }]
+        }));
+        let (ids, _) = extract_task_scope_from_page(&html).unwrap();
+        assert_eq!(ids, vec!["real-drop"]);
     }
 
     #[test]
